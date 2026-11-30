@@ -311,7 +311,8 @@ void execute_sql_command(const char *sql)
     strcmp(operation, "INSERT") == 0 ||
     strcmp(operation, "SELECT") == 0 ||
     strcmp(operation, "UPDATE") == 0 ||
-    strcmp(operation, "DELETE") == 0)
+    strcmp(operation, "DELETE") == 0 ||
+    strcmp(operation, "ALTER") == 0)
 {
     execute_sql_command(command);
 }

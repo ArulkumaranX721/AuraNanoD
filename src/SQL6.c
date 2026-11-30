@@ -233,4 +233,118 @@ static int select_query(S6Tok*t,int n){if(n<4||!ieq(t[0].text,"select"))return 0
   else { for(int p=0;p<pc;p++) printf("%-18s",r->values[proj[p]]); puts(""); }
  }
  printf("%d row(s) selected.\n",m);return 1;}
-int sql6_execute(const char*sql){if(!sql)return 0;S6Tok t[256];int n=0;if(!tokenize(sql,t,&n)||n==0)return 0;if(ieq(t[0].text,"create")&&n>3&&strcmp(t[3].text,"(")==0)return create_table(t,n);if(ieq(t[0].text,"insert"))return insert_row(t,n);if(ieq(t[0].text,"select"))return select_query(t,n);return 0;}
+
+/* Sprint 8: ALTER TABLE ... ADD [COLUMN] column_name type[(length)]. */
+static int alter_table_add_column(S6Tok *t, int n)
+{
+    if (n < 6 || !ieq(t[0].text, "alter") ||
+        !ieq(t[1].text, "table") || !ieq(t[3].text, "add"))
+    {
+        puts("Sprint 8 ALTER TABLE: use ALTER TABLE table ADD [COLUMN] column type.");
+        return 1;
+    }
+
+    S6Table *tb = find_table(t[2].text);
+    if (!tb)
+    {
+        printf("Sprint 8 ALTER TABLE: table not found: %s.\n", t[2].text);
+        return 1;
+    }
+
+    int i = 4;
+    if (i < n && ieq(t[i].text, "column")) i++;
+    if (i + 1 >= n)
+    {
+        puts("Sprint 8 ALTER TABLE: missing column name or type.");
+        return 1;
+    }
+
+    const char *column_name = t[i++].text;
+    const char *type_name = t[i++].text;
+
+    if (col_index(tb, column_name) >= 0)
+    {
+        printf("Sprint 8 ALTER TABLE: column already exists: %s.\n", column_name);
+        return 1;
+    }
+    if (tb->column_count >= S6_MAX_COLUMNS)
+    {
+        puts("Sprint 8 ALTER TABLE: maximum 16 columns reached.");
+        return 1;
+    }
+    if (strlen(column_name) >= S6_NAME || strlen(type_name) >= S6_TYPE)
+    {
+        puts("Sprint 8 ALTER TABLE: column name or type is too long.");
+        return 1;
+    }
+
+    char full_type[S6_TYPE];
+    copy_text(full_type, sizeof(full_type), type_name);
+
+    /* Accept a type length written as VARCHAR(100) or VARCHAR ( 100 ). */
+    if (i < n && strcmp(t[i].text, "(") == 0)
+    {
+        if (i + 2 >= n || strcmp(t[i + 2].text, ")") != 0 ||
+            !numeric(t[i + 1].text, &(double){0}))
+        {
+            puts("Sprint 8 ALTER TABLE: expected a numeric type length, e.g. VARCHAR(100).");
+            return 1;
+        }
+        if (strlen(full_type) + strlen(t[i + 1].text) + 3 >= sizeof(full_type))
+        {
+            puts("Sprint 8 ALTER TABLE: type declaration is too long.");
+            return 1;
+        }
+        strcat(full_type, "(");
+        strcat(full_type, t[i + 1].text);
+        strcat(full_type, ")");
+        i += 3;
+    }
+
+    if (i < n && strcmp(t[i].text, ";") == 0) i++;
+    if (i != n)
+    {
+        puts("Sprint 8 ALTER TABLE: unexpected extra tokens.");
+        return 1;
+    }
+
+    /* Add metadata only; existing rows keep their values and the new field is empty. */
+    int old_count = tb->column_count;
+    S6Column *new_column = &tb->columns[old_count];
+    memset(new_column, 0, sizeof(*new_column));
+    copy_text(new_column->name, sizeof(new_column->name), column_name);
+    copy_text(new_column->type, sizeof(new_column->type), full_type);
+    tb->column_count++;
+
+    if (!save_schema())
+    {
+        tb->column_count = old_count;
+        memset(new_column, 0, sizeof(*new_column));
+        puts("Sprint 8 ALTER TABLE: failed to save schema; change was rolled back.");
+        return 1;
+    }
+
+    printf("Sprint 8: column %s added to table %s.\n", column_name, tb->name);
+    printf("Existing rows are preserved; the new column is empty for existing rows.\n");
+    return 1;
+}
+
+int sql6_execute(const char *sql)
+{
+    if (!sql) return 0;
+    S6Tok t[256];
+    int n = 0;
+    if (!tokenize(sql, t, &n) || n == 0) return 0;
+
+    if (ieq(t[0].text, "create") && n > 3 &&
+        strcmp(t[3].text, "(") == 0)
+        return create_table(t, n);
+    if (ieq(t[0].text, "alter"))
+        return alter_table_add_column(t, n);
+    if (ieq(t[0].text, "insert"))
+        return insert_row(t, n);
+    if (ieq(t[0].text, "select"))
+        return select_query(t, n);
+    return 0;
+}
+
