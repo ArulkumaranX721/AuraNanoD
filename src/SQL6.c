@@ -23,13 +23,19 @@ typedef struct { uint32_t magic, version; int count; S6Table tables[S6_MAX_TABLE
 typedef struct { int table_id; char values[S6_MAX_COLUMNS][S6_VALUE]; } S6Row;
 typedef struct { uint32_t magic, version; int count; S6Row rows[S6_MAX_ROWS]; } S6RowFile;
 typedef struct { char text[S6_VALUE]; int quoted; } S6Tok;
+#define S6_EXT_NN 2u
+#define S6_EXT_UQ 4u
+static unsigned s6_flags(int tid,int col);
 static S6SchemaFile schema;
 static S6RowFile rows;
+static int s6_tx_active;
+static S6SchemaFile s6_tx_schema;
+static S6RowFile s6_tx_rows;
 
 static int ieq(const char *a,const char *b) { while(*a&&*b){if(tolower((unsigned char)*a)!=tolower((unsigned char)*b))return 0;a++;b++;}return *a==*b; }
 static void copy_text(char *dst,size_t cap,const char *src){if(!cap)return;size_t n=strlen(src);if(n>=cap)n=cap-1;memcpy(dst,src,n);dst[n]=0;}
-static int save_schema(void){ FILE*f=fopen(S6_SCHEMA_FILE,"wb"); if(!f)return 0; int ok=fwrite(&schema,sizeof(schema),1,f)==1; fclose(f); return ok; }
-static int save_rows(void){ FILE*f=fopen(S6_ROWS_FILE,"wb"); if(!f)return 0; int ok=fwrite(&rows,sizeof(rows),1,f)==1; fclose(f); return ok; }
+static int save_schema(void){ if(s6_tx_active)return 1; FILE*f=fopen(S6_SCHEMA_FILE,"wb"); if(!f)return 0; int ok=fwrite(&schema,sizeof(schema),1,f)==1; fclose(f); return ok; }
+static int save_rows(void){ if(s6_tx_active)return 1; FILE*f=fopen(S6_ROWS_FILE,"wb"); if(!f)return 0; int ok=fwrite(&rows,sizeof(rows),1,f)==1; fclose(f); return ok; }
 int sql6_initialize(void){
  FILE*f=fopen(S6_SCHEMA_FILE,"rb"); if(!f){memset(&schema,0,sizeof(schema));schema.magic=S6_MAGIC;schema.version=S6_VERSION;if(!save_schema())return 0;}
  else {S6SchemaFile x;int ok=fread(&x,sizeof(x),1,f)==1;fclose(f);if(!ok||x.magic!=S6_MAGIC||x.version!=S6_VERSION||x.count<0||x.count>S6_MAX_TABLES){puts("Sprint 6: invalid schema metadata.");return 0;}schema=x;}
@@ -66,7 +72,7 @@ static int insert_row(S6Tok*t,int n){if(n<7||!ieq(t[0].text,"insert")||!ieq(t[1]
    const char *open=strchr(ty,'(');if(open){int maxlen=atoi(open+1);if(maxlen>0&&(int)strlen(r.values[k])>maxlen){printf("Sprint 6 INSERT: value too long for column %s (max %d).\n",tb->columns[k].name,maxlen);return 1;}}
   }
  }
- rows.rows[rows.count++]=r;if(!save_rows()){rows.count--;puts("Sprint 6: failed to persist inserted row.");return 1;}printf("1 row inserted into %s.\n",tb->name);return 1;}
+ for(int k=0;k<tb->column_count;k++){unsigned fl=s6_flags(tb->table_id,k);if((fl&S6_EXT_NN)&&(!r.values[k][0]||ieq(r.values[k],"NULL"))){printf("INSERT: %s cannot be empty/NULL.\n",tb->columns[k].name);return 1;}if(fl&S6_EXT_UQ)for(int q=0;q<rows.count;q++)if(rows.rows[q].table_id==tb->table_id&&!strcmp(rows.rows[q].values[k],r.values[k])){printf("INSERT: duplicate value for UNIQUE/PRIMARY KEY column %s.\n",tb->columns[k].name);return 1;}}rows.rows[rows.count++]=r;if(!save_rows()){rows.count--;puts("Sprint 6: failed to persist inserted row.");return 1;}printf("1 row inserted into %s.\n",tb->name);return 1;}
 static int cmpval(const char*a,const char*b){double x,y;if(numeric(a,&x)&&numeric(b,&y))return x>y?1:x<y?-1:0;return strcmp(a,b);}
 static int split_qualified(const char *name, char *table, size_t table_cap,
                            char *column, size_t column_cap)
@@ -329,15 +335,150 @@ static int alter_table_add_column(S6Tok *t, int n)
     return 1;
 }
 
+
+/* Sprint 9-11 extension. Constraint/index metadata is kept in separate sidecars
+   so the existing schema.dat and schema_rows.dat formats are not changed. */
+#define S6_EXT_FILE "./data/schema_ext.dat"
+#define S6_EXT_MAX 256
+#define S6_EXT_PK 1u
+typedef struct { uint32_t magic; int count; struct {int tid,col; unsigned flags;} rule[S6_EXT_MAX]; } S6Ext;
+static S6Ext s6_ext;
+static int s6_ext_loaded;
+static int s6_ext_load(void)
+{
+    if (s6_ext_loaded)
+        return 1;
+
+    FILE *f = fopen(S6_EXT_FILE, "rb");
+    if (f)
+    {
+        S6Ext x;
+        int ok = fread(&x, sizeof(x), 1, f) == 1;
+        fclose(f);
+        if (!ok || x.magic != 0x58394558u ||
+            x.count < 0 || x.count > S6_EXT_MAX)
+            return 0;
+        s6_ext = x;
+    }
+    else
+    {
+        memset(&s6_ext, 0, sizeof(s6_ext));
+        s6_ext.magic = 0x58394558u;
+    }
+
+    s6_ext_loaded = 1;
+    return 1;
+}
+static int s6_ext_save(void){FILE*f=fopen(S6_EXT_FILE,"wb");if(!f)return 0;int ok=fwrite(&s6_ext,sizeof(s6_ext),1,f)==1;fclose(f);return ok;}
+static unsigned s6_flags(int tid,int col){for(int i=0;i<s6_ext.count;i++)if(s6_ext.rule[i].tid==tid&&s6_ext.rule[i].col==col)return s6_ext.rule[i].flags;return 0;}
+static int s6_setflag(int tid,int col,unsigned flag){
+ unsigned current=s6_flags(tid,col);
+ if((current&flag)==flag){
+  puts("Constraint already exists on this column.");
+  return 0;
+ }
+ if(flag&S6_EXT_PK){
+  for(int c=0;c<S6_MAX_COLUMNS;c++){
+   if(c!=col&&(s6_flags(tid,c)&S6_EXT_PK)){
+    puts("Constraint: table already has a PRIMARY KEY.");
+    return 0;
+   }
+  }
+ }
+ for(int i=0;i<s6_ext.count;i++){
+  if(s6_ext.rule[i].tid==tid&&s6_ext.rule[i].col==col){
+   s6_ext.rule[i].flags|=flag;
+   return s6_ext_save();
+  }
+ }
+ if(s6_ext.count>=S6_EXT_MAX)return 0;
+ int i=s6_ext.count++;
+ s6_ext.rule[i].tid=tid;
+ s6_ext.rule[i].col=col;
+ s6_ext.rule[i].flags=flag;
+ return s6_ext_save();
+}
+static int s6_drop(S6Tok*t,int n){
+ if(n<3||!ieq(t[0].text,"drop")||!ieq(t[1].text,"table"))return 0;
+ S6Table*tb=find_table(t[2].text);if(!tb){printf("DROP TABLE: table not found: %s\n",t[2].text);return 1;}
+ int tid=tb->table_id, pos=(int)(tb-schema.tables);
+ for(int r=0;r<rows.count;){if(rows.rows[r].table_id==tid){memmove(&rows.rows[r],&rows.rows[r+1],(size_t)(rows.count-r-1)*sizeof(S6Row));rows.count--;}else r++;}
+ memmove(&schema.tables[pos],&schema.tables[pos+1],(size_t)(schema.count-pos-1)*sizeof(S6Table));schema.count--;
+ for(int k=0;k<s6_ext.count;){if(s6_ext.rule[k].tid==tid){memmove(&s6_ext.rule[k],&s6_ext.rule[k+1],(size_t)(s6_ext.count-k-1)*sizeof(s6_ext.rule[0]));s6_ext.count--;}else k++;}
+ if(!save_schema()||!save_rows()||!s6_ext_save()){puts("DROP TABLE: failed to save changes.");return 1;}
+ printf("Table %s dropped. Schema-based rows were removed.\n",t[2].text);return 1;
+}
+static int s6_constraint(S6Tok*t,int n){
+ if(n<5||!ieq(t[0].text,"alter")||!ieq(t[1].text,"table")||!ieq(t[3].text,"add"))return 0;
+ S6Table*tb=find_table(t[2].text);if(!tb)return 0;
+ int i=4;unsigned flag=0;
+ if(ieq(t[i].text,"constraint")){if(i+2>=n)return 1;i+=2;}
+ if(ieq(t[i].text,"primary")&&i+1<n&&ieq(t[i+1].text,"key")){flag=S6_EXT_PK|S6_EXT_NN|S6_EXT_UQ;i+=2;}
+ else if(ieq(t[i].text,"not")&&i+1<n&&ieq(t[i+1].text,"null")){flag=S6_EXT_NN;i+=2;}
+ else if(ieq(t[i].text,"unique")){flag=S6_EXT_UQ;i++;}
+ else return 0;
+ if(i<n&&strcmp(t[i].text,"(")==0)i++;
+ if(i>=n){puts("Constraint: column name is required.");return 1;}
+ int c=col_index(tb,t[i].text);
+ if(c<0){printf("Constraint: unknown column %s.\n",t[i].text);return 1;}
+ if(flag&S6_EXT_PK){
+  for(int k=0;k<tb->column_count;k++)if(s6_flags(tb->table_id,k)&S6_EXT_PK){
+   puts("Constraint: table already has a PRIMARY KEY.");return 1;
+  }
+ }
+ unsigned current=s6_flags(tb->table_id,c);
+ if((current&flag)==flag){printf("Constraint already exists on %s.%s.\n",tb->name,tb->columns[c].name);return 1;}
+ for(int r=0;r<rows.count;r++)if(rows.rows[r].table_id==tb->table_id){
+  if((flag&S6_EXT_NN)&&(!rows.rows[r].values[c][0]||ieq(rows.rows[r].values[c],"NULL"))){puts("Constraint: existing empty values prevent NOT NULL.");return 1;}
+  if(flag&S6_EXT_UQ)for(int q=0;q<r;q++)if(rows.rows[q].table_id==tb->table_id&&!strcmp(rows.rows[q].values[c],rows.rows[r].values[c])){puts("Constraint: duplicate existing values prevent UNIQUE.");return 1;}
+ }
+ if(!s6_setflag(tb->table_id,c,flag))puts("Constraint: could not save rule.");
+ else printf("Constraint added on %s.%s.\n",tb->name,tb->columns[c].name);
+ return 1;
+}
+static int s6_index_stmt(S6Tok*t,int n){
+ if(n<7||!ieq(t[0].text,"create")||!ieq(t[1].text,"index"))return 0;
+ int on=-1;for(int i=3;i<n;i++)if(ieq(t[i].text,"on")){on=i;break;}
+ if(on<0||on+2>=n){puts("CREATE INDEX idx ON table (column)");return 1;}
+ S6Table*tb=find_table(t[on+1].text);if(!tb){puts("CREATE INDEX: table not found.");return 1;}
+ int c=on+2;if(strcmp(t[c].text,"(")==0)c++;if(c>=n)return 1;
+ int ci=col_index(tb,t[c].text);if(ci<0){puts("CREATE INDEX: unknown column.");return 1;}
+ /* Persist index declaration as a UNIQUE-free index flag in sidecar metadata. */
+ if(!s6_setflag(tb->table_id,ci,8u))puts("CREATE INDEX: failed to persist index.");else printf("Index %s registered on %s.%s.\n",t[2].text,tb->name,tb->columns[ci].name);
+ puts("This release records the index definition; indexed lookup acceleration is not yet implemented.");
+ return 1;
+}
+static int s6_tx_stmt(S6Tok*t,int n){
+ if(ieq(t[0].text,"begin")||(ieq(t[0].text,"start")&&n>1&&ieq(t[1].text,"transaction"))){
+  if(s6_tx_active){puts("Transaction already active.");return 1;}
+  s6_tx_schema=schema;s6_tx_rows=rows;s6_tx_active=1;puts("Transaction started.");return 1;
+ }
+ if(ieq(t[0].text,"commit")){
+  if(!s6_tx_active){puts("No active transaction.");return 1;}
+  s6_tx_active=0;if(!save_schema()||!save_rows()){puts("COMMIT: disk save failed.");return 1;}puts("Transaction committed.");return 1;
+ }
+ if(ieq(t[0].text,"rollback")){
+  if(!s6_tx_active){puts("No active transaction.");return 1;}
+  schema=s6_tx_schema;rows=s6_tx_rows;s6_tx_active=0;puts("Transaction rolled back.");return 1;
+ }
+ return 0;
+}
+
 int sql6_execute(const char *sql)
 {
     if (!sql) return 0;
     S6Tok t[256];
     int n = 0;
     if (!tokenize(sql, t, &n) || n == 0) return 0;
+    if (!s6_ext_load()) { puts("Sprint 9: cannot load constraint metadata."); return 1; }
+    if (s6_tx_stmt(t,n)) return 1;
+    if (s6_drop(t,n)) return 1;
+    if (s6_constraint(t,n)) return 1;
+    if (s6_index_stmt(t,n)) return 1;
 
-    if (ieq(t[0].text, "create") && n > 3 &&
-        strcmp(t[3].text, "(") == 0)
+    /* Do not let incomplete CREATE TABLE statements fall through to the legacy
+       table parser. Schema tables must always include column definitions. */
+    if (ieq(t[0].text, "create") && n >= 2 && ieq(t[1].text, "table"))
         return create_table(t, n);
     if (ieq(t[0].text, "alter"))
         return alter_table_add_column(t, n);
