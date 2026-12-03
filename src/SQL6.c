@@ -32,6 +32,16 @@ static int s6_tx_active;
 static S6SchemaFile s6_tx_schema;
 static S6RowFile s6_tx_rows;
 
+#define S6_INDEX_FILE "./data/schema_indexes.dat"
+#define S6_INDEX_MAGIC 0x58313249u
+#define S6_INDEX_MAX (S6_MAX_ROWS * S6_MAX_COLUMNS)
+typedef struct { int tid, col, row_no; char value[S6_VALUE]; } S6IndexEntry;
+typedef struct { uint32_t magic; int count; S6IndexEntry entries[S6_INDEX_MAX]; } S6IndexFile;
+static int s6_index_ready;
+static int s6_index_rebuild(void);
+static int s6_index_lookup(int tid, int col, const char *value,
+                           int *row_numbers, int capacity);
+
 static int ieq(const char *a,const char *b) { while(*a&&*b){if(tolower((unsigned char)*a)!=tolower((unsigned char)*b))return 0;a++;b++;}return *a==*b; }
 static void copy_text(char *dst,size_t cap,const char *src){if(!cap)return;size_t n=strlen(src);if(n>=cap)n=cap-1;memcpy(dst,src,n);dst[n]=0;}
 static int save_schema(void){ if(s6_tx_active)return 1; FILE*f=fopen(S6_SCHEMA_FILE,"wb"); if(!f)return 0; int ok=fwrite(&schema,sizeof(schema),1,f)==1; fclose(f); return ok; }
@@ -55,7 +65,17 @@ static int tokenize(const char*s,S6Tok*t,int*count){int n=0;while(*s){while(issp
 static int create_table(S6Tok*t,int n){
  if(n<5||!ieq(t[0].text,"create")||!ieq(t[1].text,"table")||strcmp(t[3].text,"(")!=0){puts("Sprint 6 SQL: expected CREATE TABLE name (column type, ...).");return 1;}
  const char*name=t[2].text;if(find_table(name)){printf("Sprint 6: table already has a schema: %s\n",name);return 1;}
- TM_Table tm;if(!table_manager_find(name,&tm)){if(!table_manager_create(name)||!table_manager_find(name,&tm)){puts("Sprint 6: could not create table.");return 1;}}
+ TM_Table tmTM_Table tm;
+
+if (!table_manager_find(name, &tm))
+{
+    if (!table_manager_create(name) ||
+        !table_manager_find(name, &tm))
+    {
+        puts("Sprint 6: could not create table.");
+        return 1;
+    }
+}
  if(schema.count>=S6_MAX_TABLES){puts("Sprint 6: maximum schema table count reached.");return 1;}
  S6Table tmp;memset(&tmp,0,sizeof(tmp));tmp.table_id=tm.table_id;copy_text(tmp.name,sizeof(tmp.name),name);int i=4;
  while(i<n&&strcmp(t[i].text,")")!=0){if(tmp.column_count>=S6_MAX_COLUMNS){puts("Sprint 6: too many columns (max 16).");return 1;}S6Column*c=&tmp.columns[tmp.column_count];copy_text(c->name,sizeof(c->name),t[i++].text);if(i>=n){puts("Sprint 6: missing column type.");return 1;}copy_text(c->type,sizeof(c->type),t[i++].text);if(i<n&&strcmp(t[i].text,"(")==0){i++;if(i<n){size_t z=strlen(c->type);if(z+strlen(t[i].text)+3<sizeof(c->type)){strcat(c->type,"(");strcat(c->type,t[i].text);strcat(c->type,")");}i++;}if(i<n&&strcmp(t[i].text,")")==0)i++;}tmp.column_count++;if(i<n&&strcmp(t[i].text,",")==0)i++;else if(i<n&&strcmp(t[i].text,")")!=0){puts("Sprint 6: expected comma between columns.");return 1;}}
@@ -72,7 +92,7 @@ static int insert_row(S6Tok*t,int n){if(n<7||!ieq(t[0].text,"insert")||!ieq(t[1]
    const char *open=strchr(ty,'(');if(open){int maxlen=atoi(open+1);if(maxlen>0&&(int)strlen(r.values[k])>maxlen){printf("Sprint 6 INSERT: value too long for column %s (max %d).\n",tb->columns[k].name,maxlen);return 1;}}
   }
  }
- for(int k=0;k<tb->column_count;k++){unsigned fl=s6_flags(tb->table_id,k);if((fl&S6_EXT_NN)&&(!r.values[k][0]||ieq(r.values[k],"NULL"))){printf("INSERT: %s cannot be empty/NULL.\n",tb->columns[k].name);return 1;}if(fl&S6_EXT_UQ)for(int q=0;q<rows.count;q++)if(rows.rows[q].table_id==tb->table_id&&!strcmp(rows.rows[q].values[k],r.values[k])){printf("INSERT: duplicate value for UNIQUE/PRIMARY KEY column %s.\n",tb->columns[k].name);return 1;}}rows.rows[rows.count++]=r;if(!save_rows()){rows.count--;puts("Sprint 6: failed to persist inserted row.");return 1;}printf("1 row inserted into %s.\n",tb->name);return 1;}
+ for(int k=0;k<tb->column_count;k++){unsigned fl=s6_flags(tb->table_id,k);if((fl&S6_EXT_NN)&&(!r.values[k][0]||ieq(r.values[k],"NULL"))){printf("INSERT: %s cannot be empty/NULL.\n",tb->columns[k].name);return 1;}if(fl&S6_EXT_UQ)for(int q=0;q<rows.count;q++)if(rows.rows[q].table_id==tb->table_id&&!strcmp(rows.rows[q].values[k],r.values[k])){printf("INSERT: duplicate value for UNIQUE/PRIMARY KEY column %s.\n",tb->columns[k].name);return 1;}}rows.rows[rows.count++]=r;if(!save_rows()){rows.count--;puts("Sprint 6: failed to persist inserted row.");return 1;}if(s6_index_ready&&!s6_index_rebuild())puts("Warning: index rebuild failed; indexed SELECT may fall back to a scan.");printf("1 row inserted into %s.\n",tb->name);return 1;}
 static int cmpval(const char*a,const char*b){double x,y;if(numeric(a,&x)&&numeric(b,&y))return x>y?1:x<y?-1:0;return strcmp(a,b);}
 static int split_qualified(const char *name, char *table, size_t table_cap,
                            char *column, size_t column_cap)
@@ -227,7 +247,27 @@ static int select_query(S6Tok*t,int n){if(n<4||!ieq(t[0].text,"select"))return 0
  else if(ieq(t[i].text,"group")&&i+2<n&&ieq(t[i+1].text,"by")){group=col_index(tb,t[i+2].text);if(group<0){printf("Sprint 6 GROUP BY: unknown column %s.\n",t[i+2].text);return 1;}i+=3;}
  else if(ieq(t[i].text,"order")&&i+2<n&&ieq(t[i+1].text,"by")){order=col_index(tb,t[i+2].text);if(order<0){printf("Sprint 6 ORDER BY: unknown column %s.\n",t[i+2].text);return 1;}i+=3;if(i<n&&ieq(t[i].text,"desc")){desc=1;i++;}else if(i<n&&ieq(t[i].text,"asc"))i++;}
  else if(ieq(t[i].text,"limit")&&i+1<n){limit=atoi(t[i+1].text);if(limit<0)limit=0;i+=2;}else i++;}
- int ix[S6_MAX_ROWS],m=0;for(int r=0;r<rows.count;r++)if(rows.rows[r].table_id==tb->table_id&&row_matches(tb,&rows.rows[r],where,wc,op,wv))ix[m++]=r;
+ int ix[S6_MAX_ROWS],m=0;
+ int indexed = 0;
+ if (where && !strcmp(op, "="))
+ {
+  int indexed_col = col_index(tb, wc);
+  if (indexed_col >= 0 && (s6_flags(tb->table_id, indexed_col) & 8u))
+  {
+   if (!s6_index_ready && !s6_index_rebuild())
+    puts("Sprint 12: index rebuild failed; using table scan.");
+   else
+   {
+    int found = s6_index_lookup(tb->table_id, indexed_col, wv, ix, S6_MAX_ROWS);
+    if (found >= 0) { m = found; indexed = 1; }
+    else puts("Sprint 12: index read failed; using table scan.");
+   }
+  }
+ }
+ if (!indexed)
+  for(int r=0;r<rows.count;r++)
+   if(rows.rows[r].table_id==tb->table_id&&row_matches(tb,&rows.rows[r],where,wc,op,wv))
+    ix[m++]=r;
  if(group>=0&&count){printf("%-18s%-18s\n",tb->columns[group].name,"COUNT(*)");printf("------------------------------------\n");int used[S6_MAX_ROWS]={0};for(int a=0;a<m;a++){int ri=ix[a];if(used[ri])continue;int cnt=0;for(int b=a;b<m;b++)if(!strcmp(rows.rows[ix[b]].values[group],rows.rows[ri].values[group])){cnt++;used[ix[b]]=1;}printf("%-18s%-18d\n",rows.rows[ri].values[group],cnt);}return 1;}
  if(count&&group<0){printf("COUNT(*)\n--------\n%d\n",m);printf("1 row(s) selected.\n");return 1;}
  if(order>=0)for(int a=0;a<m;a++)for(int b=a+1;b<m;b++){int c=cmpval(rows.rows[ix[a]].values[order],rows.rows[ix[b]].values[order]);if((!desc&&c>0)||(desc&&c<0)){int z=ix[a];ix[a]=ix[b];ix[b]=z;}}
@@ -398,6 +438,81 @@ static int s6_setflag(int tid,int col,unsigned flag){
  s6_ext.rule[i].flags=flag;
  return s6_ext_save();
 }
+
+static int s6_index_compare(const void *pa, const void *pb)
+{
+    const S6IndexEntry *a = (const S6IndexEntry *)pa;
+    const S6IndexEntry *b = (const S6IndexEntry *)pb;
+    if (a->tid != b->tid) return a->tid < b->tid ? -1 : 1;
+    if (a->col != b->col) return a->col < b->col ? -1 : 1;
+    int c = cmpval(a->value, b->value);
+    if (c != 0) return c;
+    return a->row_no < b->row_no ? -1 : a->row_no > b->row_no ? 1 : 0;
+}
+
+/* Sprint 12: persist a sorted index for every column marked with index flag 8. */
+static int s6_index_rebuild(void)
+{
+    S6IndexFile *file = (S6IndexFile *)calloc(1, sizeof(*file));
+    if (!file) return 0;
+    file->magic = S6_INDEX_MAGIC;
+    for (int r = 0; r < rows.count; ++r)
+    {
+        S6Row *row = &rows.rows[r];
+        S6Table *tb = NULL;
+        for (int t = 0; t < schema.count; ++t)
+            if (schema.tables[t].table_id == row->table_id) { tb = &schema.tables[t]; break; }
+        if (!tb) continue;
+        for (int c = 0; c < tb->column_count; ++c)
+        {
+            if (!(s6_flags(row->table_id, c) & 8u)) continue;
+            if (file->count >= S6_INDEX_MAX) { free(file); return 0; }
+            S6IndexEntry *e = &file->entries[file->count++];
+            e->tid = row->table_id; e->col = c; e->row_no = r;
+            copy_text(e->value, sizeof(e->value), row->values[c]);
+        }
+    }
+    qsort(file->entries, (size_t)file->count, sizeof(file->entries[0]), s6_index_compare);
+    FILE *f = fopen(S6_INDEX_FILE, "wb");
+    if (!f) { free(file); return 0; }
+    int ok = fwrite(file, sizeof(*file), 1, f) == 1;
+    if (fclose(f) != 0) ok = 0;
+    free(file);
+    if (ok) s6_index_ready = 1;
+    return ok;
+}
+static int s6_index_lookup(int tid, int col, const char *value, int *row_numbers, int capacity)
+{
+    S6IndexFile *file = (S6IndexFile *)malloc(sizeof(*file));
+    if (!file) return -1;
+    FILE *f = fopen(S6_INDEX_FILE, "rb");
+    if (!f) { free(file); return -1; }
+    int ok = fread(file, sizeof(*file), 1, f) == 1;
+    fclose(f);
+    if (!ok || file->magic != S6_INDEX_MAGIC || file->count < 0 ||
+        file->count > S6_INDEX_MAX) { free(file); return -1; }
+
+    int lo = 0, hi = file->count;
+    while (lo < hi)
+    {
+        int mid = lo + (hi - lo) / 2;
+        S6IndexEntry *e = &file->entries[mid];
+        int c = e->tid != tid ? (e->tid < tid ? -1 : 1) :
+                e->col != col ? (e->col < col ? -1 : 1) : cmpval(e->value, value);
+        if (c < 0) lo = mid + 1; else hi = mid;
+    }
+    int count = 0;
+    for (int i = lo; i < file->count; ++i)
+    {
+        S6IndexEntry *e = &file->entries[i];
+        if (e->tid != tid || e->col != col || cmpval(e->value, value) != 0) break;
+        if (e->row_no >= 0 && e->row_no < rows.count && count < capacity)
+            row_numbers[count++] = e->row_no;
+    }
+    free(file);
+    return count;
+}
+
 static int s6_drop(S6Tok*t,int n){
  if(n<3||!ieq(t[0].text,"drop")||!ieq(t[1].text,"table"))return 0;
  S6Table*tb=find_table(t[2].text);if(!tb){printf("DROP TABLE: table not found: %s\n",t[2].text);return 1;}
@@ -406,6 +521,8 @@ static int s6_drop(S6Tok*t,int n){
  memmove(&schema.tables[pos],&schema.tables[pos+1],(size_t)(schema.count-pos-1)*sizeof(S6Table));schema.count--;
  for(int k=0;k<s6_ext.count;){if(s6_ext.rule[k].tid==tid){memmove(&s6_ext.rule[k],&s6_ext.rule[k+1],(size_t)(s6_ext.count-k-1)*sizeof(s6_ext.rule[0]));s6_ext.count--;}else k++;}
  if(!save_schema()||!save_rows()||!s6_ext_save()){puts("DROP TABLE: failed to save changes.");return 1;}
+ s6_index_ready = 0;
+ if (!s6_index_rebuild()) puts("Warning: index rebuild failed after DROP TABLE.");
  printf("Table %s dropped. Schema-based rows were removed.\n",t[2].text);return 1;
 }
 static int s6_constraint(S6Tok*t,int n){
@@ -443,9 +560,20 @@ static int s6_index_stmt(S6Tok*t,int n){
  S6Table*tb=find_table(t[on+1].text);if(!tb){puts("CREATE INDEX: table not found.");return 1;}
  int c=on+2;if(strcmp(t[c].text,"(")==0)c++;if(c>=n)return 1;
  int ci=col_index(tb,t[c].text);if(ci<0){puts("CREATE INDEX: unknown column.");return 1;}
- /* Persist index declaration as a UNIQUE-free index flag in sidecar metadata. */
- if(!s6_setflag(tb->table_id,ci,8u))puts("CREATE INDEX: failed to persist index.");else printf("Index %s registered on %s.%s.\n",t[2].text,tb->name,tb->columns[ci].name);
- puts("This release records the index definition; indexed lookup acceleration is not yet implemented.");
+ /* Register the indexed column and build its persistent sorted entries. */
+ unsigned existing = s6_flags(tb->table_id, ci);
+ if (!(existing & 8u) && !s6_setflag(tb->table_id,ci,8u))
+ {
+  puts("CREATE INDEX: failed to persist index.");
+  return 1;
+ }
+ if (!s6_index_rebuild())
+ {
+  puts("CREATE INDEX: index build failed.");
+  return 1;
+ }
+ printf("Index %s created on %s.%s; index file rebuilt.\n",
+        t[2].text, tb->name, tb->columns[ci].name);
  return 1;
 }
 static int s6_tx_stmt(S6Tok*t,int n){
@@ -455,11 +583,20 @@ static int s6_tx_stmt(S6Tok*t,int n){
  }
  if(ieq(t[0].text,"commit")){
   if(!s6_tx_active){puts("No active transaction.");return 1;}
-  s6_tx_active=0;if(!save_schema()||!save_rows()){puts("COMMIT: disk save failed.");return 1;}puts("Transaction committed.");return 1;
+  s6_tx_active=0;if(!save_schema()||!save_rows()){puts("COMMIT: disk save failed.");return 1;}
+  s6_index_ready = 0;
+  if (!s6_index_rebuild())
+   puts("Warning: index rebuild failed after COMMIT.");
+  puts("Transaction committed.");
+  return 1;
  }
  if(ieq(t[0].text,"rollback")){
   if(!s6_tx_active){puts("No active transaction.");return 1;}
-  schema=s6_tx_schema;rows=s6_tx_rows;s6_tx_active=0;puts("Transaction rolled back.");return 1;
+  schema=s6_tx_schema;rows=s6_tx_rows;s6_tx_active=0;
+  if (!save_schema() || !save_rows()) puts("ROLLBACK: disk restore failed.");
+  s6_index_ready = 0;
+  if (!s6_index_rebuild()) puts("Warning: index rebuild failed after ROLLBACK.");
+  puts("Transaction rolled back.");return 1;
  }
  return 0;
 }
@@ -471,6 +608,7 @@ int sql6_execute(const char *sql)
     int n = 0;
     if (!tokenize(sql, t, &n) || n == 0) return 0;
     if (!s6_ext_load()) { puts("Sprint 9: cannot load constraint metadata."); return 1; }
+    if (!s6_index_ready) (void)s6_index_rebuild();
     if (s6_tx_stmt(t,n)) return 1;
     if (s6_drop(t,n)) return 1;
     if (s6_constraint(t,n)) return 1;

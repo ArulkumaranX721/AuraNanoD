@@ -29,8 +29,13 @@ Notes / limitations:
 - Constraint syntax is ALTER TABLE ... ADD [CONSTRAINT name] PRIMARY KEY/UNIQUE/NOT NULL (column).
   Inline constraints in CREATE TABLE are not implemented in this patch.
 - Index command currently persists an index flag/definition on the column and reports that
-  lookup acceleration is not implemented yet. It is not a B-tree/hash index and does not speed up SELECT.
+  Sprint 12 adds a persistent sorted index and binary-search acceleration for equality predicates (=).
 - BEGIN/COMMIT/ROLLBACK snapshot and restore schema-based rows/schema in memory. Sidecar constraint/index changes are not transactionally rolled back.
 - DROP TABLE removes the schema-based table and its rows/constraint flags. The legacy TableManager's table entry is retained; recreating the same name reuses its table ID.
 - Constraints and index flags use ./data/schema_ext.dat. Keep this file with your data folder.
 - Make a backup of ./data before testing DROP TABLE or transactions.
+
+Sprint 12 follow-up:
+- CREATE INDEX now builds data/schema_indexes.dat.
+- SELECT equality predicates on indexed columns use binary search.
+- See ../SPRINT12_README.txt and ../SPRINT12_TESTS.sql for details and limits.
