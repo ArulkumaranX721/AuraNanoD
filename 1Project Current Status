@@ -1,0 +1,106 @@
+Phase 1 – SQL fundamentals
+Sprint	Features	Status
+1	Basic SQL command processing and WHERE filtering	Completed
+2	UPDATE and DELETE operations	Completed
+3	ORDER BY and LIMIT	Completed
+4	Aggregate functions such as COUNT, SUM, AVG, MIN, MAX	Completed
+5	GROUP BY, including multiple-column grouping	Completed
+
+Confirmed milestone: Sprints 1–5 were pushed to GitHub in commit 7ef9ba0, which added multiple-column GROUP BY support.
+
+Phase 2 – Tables and relational SQL
+Sprint	Features	Status
+6	Custom CREATE TABLE, multiple columns, INT, VARCHAR, multi-row INSERT, projections and queries	Tested
+7	INNER JOIN between tables	Verification needed
+8	ALTER TABLE ADD COLUMN, preserving existing records	Tested
+
+Sprint 6 testing included:
+- Creating tables with multiple columns.
+- Inserting multiple records.
+- Selecting all or specific columns.
+- Text-based WHERE conditions.
+- GROUP BY, COUNT(*), ORDER BY and LIMIT.
+Sprint 8 test confirmed that adding email VARCHAR(100) preserved existing employee rows, with the new column initially empty.
+
+
+Phase 4 – Upcoming development
+These are the remaining planned sprints in our roadmap.
+Sprint 13 – Storage Engine and Recovery
+Upcoming
+
+
+
+
+
+
+
+
+
+medium.com
+
+
+- Page-level storage improvements.
+- Buffer pool management and page replacement.
+- Dirty-page handling.
+- Crash recovery mechanisms.
+- Data consistency after unexpected shutdown.
+- Storage integrity checks.
+
+Sprint 14 – Access Control and Security
+Upcoming
+
+- Database users and authentication.
+- CREATE USER and DROP USER.
+- GRANT and REVOKE.
+- Table-level permissions.
+- Restrict unauthorized operations.
+
+Sprint 15 – Final Testing and Benchmarking
+Upcoming
+
+- Full SQL test suite.
+- Multiple-table testing.
+- Large dataset testing.
+- Index performance benchmarks.
+- Storage and recovery tests.
+- Memory leak and error handling checks.
+- Bug fixing and final documentation.
+- Release-ready C17 build.
+
+Full roadmap at a glance
+Sprint stages grouped by current progress. These are roadmap counts, not a percentage-complete measurement.
+
+
+02468Completed coreTested table workVerification neededCore tests passedUpcoming
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+What we should do next
+I recommend this order:
+1. Sprint 13: Improve storage and recovery.
+2. Sprint 14: Add database security and user permissions.
+3. Sprint 15: Complete testing, benchmarks and documentation.
+Before calling the project production-ready, we should also revisit Sprint 7 and complete the remaining verification for S9–S12.
+Final target
+By the end of Sprint 15, the goal is to have:
+- A C17 command-line database engine.
+- SQL table creation and manipulation.
+- Filtering, grouping, aggregation and joins.
+- Constraints and indexes.
+- Transaction support.
+- Persistent storage and recovery.
+- Database authentication and permissions.
+- Testing and performance benchmarks.
+My recommendation: Let's complete Sprint 13 next, without introducing Python or other runtime dependencies. Keep the database engine entirely in C.
