@@ -65,7 +65,7 @@ static int tokenize(const char*s,S6Tok*t,int*count){int n=0;while(*s){while(issp
 static int create_table(S6Tok*t,int n){
  if(n<5||!ieq(t[0].text,"create")||!ieq(t[1].text,"table")||strcmp(t[3].text,"(")!=0){puts("Sprint 6 SQL: expected CREATE TABLE name (column type, ...).");return 1;}
  const char*name=t[2].text;if(find_table(name)){printf("Sprint 6: table already has a schema: %s\n",name);return 1;}
- TM_Table tmTM_Table tm;
+ TM_Table tm;;
 
 if (!table_manager_find(name, &tm))
 {
