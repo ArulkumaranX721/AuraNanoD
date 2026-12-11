@@ -12,6 +12,7 @@ int recovery_manager_log_page_write(uint64_t transaction_id,
                                     uint32_t page_id,
                                     const unsigned char page[PAGE_SIZE]);
 int recovery_manager_commit(uint64_t transaction_id);
+int recovery_manager_abort(uint64_t transaction_id);
 int recovery_manager_recover(void);
 void recovery_manager_show_info(void);
 

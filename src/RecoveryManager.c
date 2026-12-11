@@ -40,6 +40,7 @@ typedef struct
 static char wal_path[WAL_PATH_SIZE];
 static char pages_path[WAL_PATH_SIZE];
 static uint64_t next_transaction_id = 1;
+static uint64_t active_transaction_id = 0;
 static int initialized = 0;
 static unsigned long long records_written = 0;
 static unsigned long long pages_replayed = 0;
@@ -185,8 +186,16 @@ int recovery_manager_initialize(const char *storage_directory)
     }
     free(committed_transactions.items);
     committed_transactions = committed;
-    if (max_id == UINT64_MAX) return 0;
+    if (max_id == UINT64_MAX)
+    {
+        free(committed_transactions.items);
+        committed_transactions.items = NULL;
+        committed_transactions.count = 0;
+        committed_transactions.capacity = 0;
+        return 0;
+    }
     next_transaction_id = max_id + 1u;
+    active_transaction_id = 0;
     initialized = 1;
     printf("Recovery Manager initialized. Next transaction ID: %llu\n",
            (unsigned long long)next_transaction_id);
@@ -212,7 +221,9 @@ static int append_record(const WalHeader *header, const unsigned char *payload)
 int recovery_manager_begin(uint64_t *transaction_id)
 {
     if (!initialized || transaction_id == NULL || next_transaction_id == UINT64_MAX) return 0;
+    if (active_transaction_id != 0) return 0;
     *transaction_id = next_transaction_id++;
+    active_transaction_id = *transaction_id;
     return 1;
 }
 
@@ -221,6 +232,7 @@ int recovery_manager_log_page_write(uint64_t transaction_id, uint32_t page_id,
 {
     WalHeader header;
     if (!initialized || transaction_id == 0 || page == NULL ||
+        transaction_id != active_transaction_id ||
         id_contains(&committed_transactions, transaction_id)) return 0;
     memset(&header, 0, sizeof(header));
     memcpy(header.magic, WAL_MAGIC, 4);
@@ -236,14 +248,29 @@ int recovery_manager_log_page_write(uint64_t transaction_id, uint32_t page_id,
 int recovery_manager_commit(uint64_t transaction_id)
 {
     WalHeader header;
-    if (!initialized || transaction_id == 0) return 0;
+    if (!initialized || transaction_id == 0 ||
+        transaction_id != active_transaction_id) return 0;
     memset(&header, 0, sizeof(header));
     memcpy(header.magic, WAL_MAGIC, 4);
     header.version = WAL_VERSION;
     header.type = WAL_COMMIT;
     header.transaction_id = transaction_id;
-    if (!append_record(&header, NULL)) return 0;
+    if (!append_record(&header, NULL))
+    {
+        active_transaction_id = 0;
+        return 0;
+    }
+    active_transaction_id = 0;
     return id_add(&committed_transactions, transaction_id);
+}
+
+int recovery_manager_abort(uint64_t transaction_id)
+{
+    if (!initialized || transaction_id == 0 ||
+        transaction_id != active_transaction_id) return 0;
+    /* An uncommitted page image is ignored during recovery. */
+    active_transaction_id = 0;
+    return 1;
 }
 
 int recovery_manager_recover(void)
@@ -256,6 +283,7 @@ int recovery_manager_recover(void)
     unsigned char *payload = NULL;
     int ok = 1;
     if (!initialized || !scan_commits(&committed, &max_id)) return 0;
+    pages_replayed = 0;
     wal = fopen(wal_path, "rb");
     if (wal == NULL) { free(committed.items); return 1; }
     payload = (unsigned char *)malloc(PAGE_SIZE);

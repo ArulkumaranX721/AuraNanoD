@@ -10,7 +10,7 @@
 #include <sys/types.h>
 #endif
 
-#include "Storage.h"
+#include "storage.h"
 
 #define STORAGE_VERSION 1
 

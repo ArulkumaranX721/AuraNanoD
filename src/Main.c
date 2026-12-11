@@ -3,6 +3,7 @@
 #include "storage.h"
 #include "RecordManager.h"
 #include "PageManager.h"
+#include "RecoveryManager.h"
 #include "BufferPool.h"
 #include "TableManager.h"
 #include "TableRecordManager.h"
@@ -33,14 +34,25 @@ if (!storage_initialize(&database))
     return 1;
 }
 
-/* Initialize page storage */
+/* Sprint 13A: recover committed pages before PageManager loads page_count. */
+if (!recovery_manager_initialize(database.storage_path))
+{
+    printf("\nLuraXDB could not initialize the Recovery Manager.\n");
+    return 1;
+}
+
+if (!recovery_manager_recover())
+{
+    printf("\nLuraXDB could not recover committed pages. Startup stopped safely.\n");
+    return 1;
+}
+
 if (!page_manager_initialize(database.storage_path))
 {
     printf("\nLuraXDB could not initialize page storage.\n");
     return 1;
 }
 
-/* Initialize buffer pool */
 if (!buffer_pool_initialize())
 {
     printf("\nLuraXDB could not initialize the buffer pool.\n");
@@ -66,20 +78,9 @@ if (!table_record_manager_initialize())
     return 1;
 }
 
-/* Initialize page-based Record Manager */
 if (!record_manager_initialize())
 {
     printf("\nLuraXDB could not initialize Record Manager.\n");
-    return 1;
-}
-if (!page_manager_initialize(database.storage_path))
-{
-    printf("\nLuraXDB could not initialize page storage.\n");
-    return 1;
-}
-if (!buffer_pool_initialize())
-{
-    printf("\nLuraXDB could not initialize the buffer pool.\n");
     return 1;
 }
 

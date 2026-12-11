@@ -41,8 +41,14 @@ printf("CREATE TABLE <name> (col TYPE, ...) - Create a Sprint 6 schema table\n")
 printf("INSERT INTO <table> VALUES ('key', 'value') - legacy table\n");
 printf("INSERT INTO <table> VALUES (v1, v2, ...) - schema table\n");
 printf("SELECT * FROM <table> - Display table records\n");
-printf("UPDATE <table> SET value = 'new value' WHERE id = 'key';\n");
-printf("DELETE FROM <table> WHERE id = 'key';\n");
+printf("UPDATE <table> SET column = value WHERE condition [AND/OR condition];\n");
+printf("UPDATE employees SET age = 30 WHERE name = 'Arul';\n");
+printf("DELETE FROM <table> WHERE condition [AND/OR condition];\n");
+printf("ALTER TABLE child ADD FOREIGN KEY (column) REFERENCES parent (column);\n");
+printf("SELECT * FROM A LEFT JOIN B ON A.id = B.a_id;\n");
+printf("SELECT * FROM A RIGHT JOIN B ON A.id = B.a_id;\n");
+printf("SELECT A.name, B.title, C.city FROM A JOIN B ON A.id = B.a_id JOIN C ON B.city_id = C.id;\n");
+printf("BEGIN; COMMIT; ROLLBACK; - Basic schema transaction commands\n");
 printf("SELECT * FROM <table> ORDER BY id ASC LIMIT 5;\n");
 printf("SELECT id, COUNT(*) FROM <table> GROUP BY id;\n");
 printf("SELECT value, COUNT(*) FROM <table> GROUP BY value;\n");
@@ -293,6 +299,8 @@ void execute_sql_command(const char *sql)
 
         memcpy(operation, operation_start, operation_length);
         operation[operation_length] = '\0';
+        if (operation_length > 0 && operation[operation_length - 1] == ';')
+            operation[operation_length - 1] = '\0';
 
         for (size_t i = 0; operation[i] != '\0'; i++)
         {

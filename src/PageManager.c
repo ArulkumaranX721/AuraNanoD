@@ -3,6 +3,7 @@
 #include <limits.h>
 
 #include "PageManager.h"
+#include "RecoveryManager.h"
 
 #define PAGE_FILE_SIZE 512
 
@@ -101,24 +102,16 @@ int page_manager_initialize(const char *directory)
     return 1;
 }
 
-int page_manager_write_text(int page_id, const char *text)
+/* Apply a page image only after its WAL transaction has been committed. */
+static int page_manager_write_image(int page_id, const unsigned char *page)
 {
     FILE *file;
-    unsigned char page[PAGE_SIZE] = {0};
     long offset;
-    size_t text_length;
+    uint64_t transaction_id;
 
-    if (page_id < 0 || text == NULL)
+    if (page_id < 0 || page == NULL || page_file[0] == '\0')
     {
-        printf("Error: Invalid page ID or text.\n");
-        return 0;
-    }
-
-    text_length = strlen(text);
-
-    if (text_length >= PAGE_SIZE)
-    {
-        printf("Error: Text is too large for one page.\n");
+        printf("Error: Invalid page write request or storage is not initialized.\n");
         return 0;
     }
 
@@ -135,50 +128,77 @@ int page_manager_write_text(int page_id, const char *text)
         return 0;
     }
 
+    /* WAL order: BEGIN -> PAGE IMAGE -> durable COMMIT -> data-page write. */
+    if (!recovery_manager_begin(&transaction_id))
+    {
+        printf("Error: Could not begin WAL transaction.\n");
+        return 0;
+    }
+
+    if (!recovery_manager_log_page_write(transaction_id, (uint32_t)page_id, page))
+    {
+        recovery_manager_abort(transaction_id);
+        printf("Error: Could not write page image to WAL. Data page was not changed.\n");
+        return 0;
+    }
+
+    if (!recovery_manager_commit(transaction_id))
+    {
+        recovery_manager_abort(transaction_id);
+        printf("Error: WAL commit failed. Data page was not changed.\n");
+        return 0;
+    }
+
     offset = (long)page_id * PAGE_SIZE;
-
-    memcpy(page, text, text_length);
-
     file = fopen(page_file, "r+b");
-
+    if (file == NULL) file = fopen(page_file, "w+b");
     if (file == NULL)
     {
-        file = fopen(page_file, "w+b");
-    }
-
-    if (file == NULL)
-    {
-        printf("Error: Could not open pages.dat.\n");
+        printf("Error: Could not open pages.dat after WAL commit. Restart recovery will retry.\n");
         return 0;
     }
 
-    if (fseek(file, offset, SEEK_SET) != 0)
+    if (fseek(file, offset, SEEK_SET) != 0 ||
+        fwrite(page, 1, PAGE_SIZE, file) != PAGE_SIZE ||
+        fflush(file) != 0)
     {
-        printf("Error: Could not seek to the requested page.\n");
         fclose(file);
-        return 0;
-    }
-
-    if (fwrite(page, 1, PAGE_SIZE, file) != PAGE_SIZE)
-    {
-        printf("Error: Could not write the complete page.\n");
-        fclose(file);
+        printf("Error: Page write failed after WAL commit. Restart recovery will retry.\n");
         return 0;
     }
 
     if (fclose(file) != 0)
     {
-        printf("Error: Could not close the page file.\n");
+        printf("Error: Could not close pages.dat after WAL commit. Restart recovery will retry.\n");
         return 0;
     }
 
-    if (page_id == page_count)
+    if (page_id == page_count) page_count++;
+    return 1;
+}
+
+int page_manager_write_text(int page_id, const char *text)
+{
+    unsigned char page[PAGE_SIZE] = {0};
+    size_t text_length;
+
+    if (page_id < 0 || text == NULL)
     {
-        page_count++;
+        printf("Error: Invalid page ID or text.\n");
+        return 0;
     }
 
-    printf("Page %d written successfully.\n", page_id);
+    text_length = strlen(text);
+    if (text_length >= PAGE_SIZE)
+    {
+        printf("Error: Text is too large for one page.\n");
+        return 0;
+    }
 
+    memcpy(page, text, text_length);
+    if (!page_manager_write_image(page_id, page)) return 0;
+
+    printf("Page %d written successfully (WAL protected).\n", page_id);
     return 1;
 }
 
@@ -265,79 +285,17 @@ int page_manager_write_page(
     size_t buffer_size
 )
 {
-    FILE *file;
-    long offset;
-
-    if (page_id < 0 || buffer == NULL || buffer_size != PAGE_SIZE)
+    if (buffer == NULL || buffer_size != PAGE_SIZE)
     {
-        printf("Error: Invalid page ID, buffer, or page size.\n");
+        printf("Error: Invalid page buffer or page size.\n");
         return 0;
     }
 
-    if (page_file[0] == '\0')
-    {
-        printf("Error: Page storage is not initialized.\n");
-        return 0;
-    }
+    if (!page_manager_write_image(page_id, buffer)) return 0;
 
-    if (page_id > INT_MAX / PAGE_SIZE)
-    {
-        printf("Error: Page ID is too large.\n");
-        return 0;
-    }
-
-    if (page_id > page_count)
-    {
-        printf("Error: Pages must be created sequentially.\n");
-        printf("Next available page ID: %d\n", page_count);
-        return 0;
-    }
-
-    offset = (long)page_id * PAGE_SIZE;
-
-    file = fopen(page_file, "r+b");
-
-    if (file == NULL)
-    {
-        file = fopen(page_file, "w+b");
-    }
-
-    if (file == NULL)
-    {
-        printf("Error: Could not open pages.dat.\n");
-        return 0;
-    }
-
-    if (fseek(file, offset, SEEK_SET) != 0)
-    {
-        printf("Error: Could not seek to the requested page.\n");
-        fclose(file);
-        return 0;
-    }
-
-    if (fwrite(buffer, 1, PAGE_SIZE, file) != PAGE_SIZE)
-    {
-        printf("Error: Could not write the complete page.\n");
-        fclose(file);
-        return 0;
-    }
-
-    if (fclose(file) != 0)
-    {
-        printf("Error: Could not close the page file.\n");
-        return 0;
-    }
-
-    if (page_id == page_count)
-    {
-        page_count++;
-    }
-
-    printf("Raw page %d written successfully.\n", page_id);
-
+    printf("Raw page %d written successfully (WAL protected).\n", page_id);
     return 1;
 }
-
 
 /* Read a complete raw binary page from disk */
 int page_manager_read_page(
