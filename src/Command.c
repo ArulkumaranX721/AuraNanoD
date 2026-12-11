@@ -11,6 +11,7 @@
 #include "TableRecordManager.h"
 #include "TableManager.h"
 #include "SQL6.h"
+#include "UserManager.h"
 
 
 void show_help(void)
@@ -68,6 +69,14 @@ printf("WHERE value LIKE '%%Database%%'\n");
 printf("WHERE (id = '101' OR id = '102') AND value LIKE '%%Engineer%%'\n");
 printf("WHERE id IN ('101', '102')\n");
 printf("WHERE id BETWEEN '101' AND '200'\n");
+printf("\nSprint 19 - User Management:\n");
+printf("CREATE USER <username> - Create a database user\n");
+printf("SHOW USERS             - Display database users\n");
+printf("WHOAMI                 - Display logged-in user\n");
+printf("DISABLE USER <username> - Disable a user\n");
+printf("ENABLE USER <username>  - Enable a user\n");
+printf("ALTER USER <username> PASSWORD - Change user password\n");
+printf("DROP USER <username>   - Delete a user\n");
 }
 
 void clear_screen()
@@ -112,6 +121,10 @@ void show_version(void)
 
 void execute_sql_command(const char *sql)
 {
+      if (user_manager_execute_command(sql))
+    {
+        return;
+    }
     /* Sprint 6 schema SQL runs first; legacy ID/VALUE SQL remains supported. */
     if (sql6_execute(sql))
     {
@@ -232,6 +245,7 @@ void execute_sql_command(const char *sql)
             break;
     }
 }
+
 
 
    void command_loop(DatabaseConfig *database)
@@ -590,7 +604,17 @@ else if (strcmp(operation, "PAGEREAD") == 0)
     {
         printf("Page %d contents: %s\n", page_id, buffer);
     }
-}
+   }
+           else if (strcmp(operation, "SHOW") == 0 ||
+                 strcmp(operation, "WHOAMI") == 0 ||
+                 strcmp(operation, "DISABLE") == 0 ||
+                 strcmp(operation, "ENABLE") == 0)
+        {
+            if (!user_manager_execute_command(command))
+            {
+                printf("Invalid user-management command.\n");
+            }
+        }
         else
         {
             printf("Unknown command: %s\n", operation);
