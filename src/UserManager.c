@@ -21,7 +21,7 @@
 typedef struct {
     char magic[8];
     uint32_t version;
-    uint32_t count;
+    uint32_t count;         
 } UM_Header;
 
 typedef struct {
@@ -210,6 +210,18 @@ static int authenticate(const char *name, const char *password) {
     }
     wipe(candidate, sizeof(candidate));
     return ok;
+}
+int user_manager_authenticate_remote(
+    const char *username,
+    const char *password)
+{
+    if (username == NULL || password == NULL)
+        return 0;
+
+    if (username[0] == '\0' || password[0] == '\0')
+        return 0;
+
+    return authenticate(username, password);
 }
 
 static int login(void) {

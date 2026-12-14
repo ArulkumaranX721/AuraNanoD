@@ -11,12 +11,15 @@
 #include "TableRecordManager.h"
 #include "SQL6.h"
 #include "UserManager.h"
+#include "LanServer.h"
+
 
 void command_loop(DatabaseConfig *database);
 
 int main(void)
 {
     DatabaseConfig database = {0};
+    int server_started = 0;
 
     printf("========================================\n");
     printf("        LuraXDB DATABASE ENGINE\n");
@@ -38,56 +41,55 @@ int main(void)
 
     if (!recovery_manager_initialize(database.storage_path))
     {
-        printf("\nLuraXDB could not initialize the Recovery Manager.\n");
+        printf("\nLuraXDB could not initialize Recovery Manager.\n");
         return 1;
     }
 
     if (!recovery_manager_recover())
     {
-        printf("\nLuraXDB could not recover committed pages. Startup stopped safely.\n");
+        printf("\nRecovery failed. Startup stopped safely.\n");
         return 1;
     }
 
     if (!page_manager_initialize(database.storage_path))
     {
-        printf("\nLuraXDB could not initialize page storage.\n");
+        printf("\nPage Manager initialization failed.\n");
         return 1;
     }
 
     if (!buffer_pool_initialize())
     {
-        printf("\nLuraXDB could not initialize the buffer pool.\n");
+        printf("\nBuffer Pool initialization failed.\n");
         return 1;
     }
 
     if (!table_manager_initialize())
     {
-        printf("Could not initialize Table Manager.\n");
+        printf("\nTable Manager initialization failed.\n");
         return 1;
     }
 
     if (!sql6_initialize())
     {
-        printf("Could not initialize Sprint 6 schema engine.\n");
+        printf("\nSQL6 initialization failed.\n");
         return 1;
     }
 
     if (!table_record_manager_initialize())
     {
-        printf("Could not initialize Table Record Manager.\n");
+        printf("\nTable Record Manager initialization failed.\n");
         return 1;
     }
 
     if (!record_manager_initialize())
     {
-        printf("\nLuraXDB could not initialize Record Manager.\n");
+        printf("\nRecord Manager initialization failed.\n");
         return 1;
     }
 
     /*
      * Sprint 19:
-     * Load users, create the first administrator if required,
-     * and authenticate before allowing database CLI access.
+     * Load users and authenticate the local administrator/user.
      */
     if (!user_manager_startup(database.storage_path))
     {
@@ -98,7 +100,25 @@ int main(void)
     printf("\nAuthenticated user: %s\n",
            user_manager_current_username());
 
+    /*
+     * Sprint 21:
+     * Start LAN TCP listener on port 5050.
+     */
+    server_started = lan_server_start(5050);
+    
+
+    if (!server_started)
+    {
+        printf("\nWarning: LAN server could not start.\n");
+        printf("Local database CLI is still available.\n");
+    }
+
     command_loop(&database);
+
+    if (server_started)
+    {
+        lan_server_stop();
+    }
 
     printf("\nLuraXDB has been shut down.\n");
 
