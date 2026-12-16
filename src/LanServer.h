@@ -1,4 +1,3 @@
-
 #ifndef LURAXDB_LAN_SERVER_H
 #define LURAXDB_LAN_SERVER_H
 
