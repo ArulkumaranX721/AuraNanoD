@@ -28,8 +28,7 @@ static int send_all(SOCKET client, const char *data, size_t length)
         int chunk = (length - sent > 0x7fffffffU)
                     ? 0x7fffffff : (int)(length - sent);
         int result = send(client, data + sent, chunk, 0);
-        if (result <= 0)
-            return 0;
+        if (result <= 0) return 0;
         sent += (size_t)result;
     }
     return 1;
@@ -45,17 +44,14 @@ static int send_line(SOCKET client, const char *message)
 static int receive_line(SOCKET client, char *buffer, size_t capacity)
 {
     size_t used = 0;
-    if (capacity < 2)
-        return -1;
+    if (capacity < 2) return -1;
 
     for (;;)
     {
         char ch;
         int result = recv(client, &ch, 1, 0);
-        if (result <= 0)
-            return 0;
-        if (ch == '\r')
-            continue;
+        if (result <= 0) return 0;
+        if (ch == '\r') continue;
         if (ch == '\n')
         {
             buffer[used] = '\0';
@@ -73,8 +69,7 @@ static int receive_line(SOCKET client, char *buffer, size_t capacity)
 static void secure_clear(char *buffer, size_t size)
 {
     volatile char *p = buffer;
-    while (size--)
-        *p++ = '\0';
+    while (size--) *p++ = '\0';
 }
 
 static int remote_login(SOCKET client, char *logged_user, size_t capacity)
@@ -86,8 +81,7 @@ static int remote_login(SOCKET client, char *logged_user, size_t capacity)
     for (int attempt = 1; attempt <= LAN_MAX_LOGIN_ATTEMPTS; ++attempt)
     {
         int received = receive_line(client, line, sizeof(line));
-        if (received != 1)
-            return 0;
+        if (received != 1) return 0;
 
         username[0] = '\0';
         password[0] = '\0';
@@ -123,8 +117,7 @@ static int remote_login(SOCKET client, char *logged_user, size_t capacity)
         secure_clear(line, sizeof(line));
         if (attempt < LAN_MAX_LOGIN_ATTEMPTS)
         {
-            if (!send_line(client, "AUTH FAIL"))
-                return 0;
+            if (!send_line(client, "AUTH FAIL")) return 0;
         }
         else
         {
@@ -134,7 +127,12 @@ static int remote_login(SOCKET client, char *logged_user, size_t capacity)
     return 0;
 }
 
-static int is_blocked_user_command(const char *sql)
+/*
+ * User administration is server-admin-only.
+ * UPDATE ... SET ... WHERE remains permitted; it is a data operation,
+ * not a user-administration command.
+ */
+static int is_blocked_admin_command(const char *sql)
 {
     char first[32] = "";
     char second[32] = "";
@@ -144,37 +142,21 @@ static int is_blocked_user_command(const char *sql)
 
     if (_stricmp(first, "WHOAMI") == 0 ||
         _stricmp(first, "SHOW") == 0 ||
-        (_stricmp(first, "CREATE") == 0 && _stricmp(second, "USER") == 0) ||
-        (_stricmp(first, "DROP") == 0 && _stricmp(second, "USER") == 0) ||
-        (_stricmp(first, "ALTER") == 0 && _stricmp(second, "USER") == 0) ||
-        _stricmp(first, "DISABLE") == 0 ||
-        _stricmp(first, "ENABLE") == 0)
+        _stricmp(first, "GRANT") == 0 ||
+        _stricmp(first, "REVOKE") == 0 ||
+        (_stricmp(first, "CREATE") == 0 &&
+            (_stricmp(second, "USER") == 0 || _stricmp(second, "ROLE") == 0)) ||
+        (_stricmp(first, "DROP") == 0 &&
+            (_stricmp(second, "USER") == 0 || _stricmp(second, "ROLE") == 0)) ||
+        (_stricmp(first, "ALTER") == 0 &&
+            (_stricmp(second, "USER") == 0 || _stricmp(second, "ROLE") == 0)) ||
+        ((_stricmp(first, "DISABLE") == 0 ||
+          _stricmp(first, "ENABLE") == 0) &&
+            _stricmp(second, "USER") == 0) ||
+        (_stricmp(first, "SET") == 0 && _stricmp(second, "ROLE") == 0))
         return 1;
 
     return 0;
-}
-
-static int is_supported_sql(const char *sql)
-{
-    char first[32] = "";
-    char second[32] = "";
-
-    if (sscanf(sql, "%31s %31s", first, second) < 1)
-        return 0;
-
-    if (_stricmp(first, "SELECT") == 0 ||
-        _stricmp(first, "UPDATE") == 0 ||
-        _stricmp(first, "DELETE") == 0 ||
-        _stricmp(first, "INSERT") == 0 ||
-        _stricmp(first, "BEGIN") == 0 ||
-        _stricmp(first, "COMMIT") == 0 ||
-        _stricmp(first, "ROLLBACK") == 0)
-        return 1;
-
-    return (_stricmp(first, "CREATE") == 0 &&
-            _stricmp(second, "TABLE") == 0) ||
-           (_stricmp(first, "ALTER") == 0 &&
-            _stricmp(second, "TABLE") == 0);
 }
 
 /* Wire format: RESULT <byte-count> CRLF, followed by exactly byte-count bytes. */
@@ -203,25 +185,28 @@ static void handle_sql_request(SOCKET client, const char *request)
     const char *result;
     size_t result_length = 0;
 
-    while (isspace((unsigned char)*sql))
-        ++sql;
+    while (isspace((unsigned char)*sql)) ++sql;
 
     if (*sql == '\0')
     {
         (void)send_line(client, "ERR: SQL statement is empty.");
         return;
     }
-    if (is_blocked_user_command(sql))
+
+    if (is_blocked_admin_command(sql))
     {
-        (void)send_line(client, "ERR: Remote user-management commands are not allowed.");
-        return;
-    }
-    if (!is_supported_sql(sql))
-    {
-        (void)send_line(client, "ERR: SQL command is not supported by the remote interface.");
+        (void)send_line(client,
+            "ERR: User/role administration is restricted to the server administrator.");
         return;
     }
 
+    /*
+     * Do not maintain a network-layer SQL whitelist here.
+     * Pass the request to the existing SQL dispatcher. The SQL parser and
+     * SQL6 engine decide which database statements are implemented.
+     * This makes new engine-supported SQL available remotely without
+     * changing the LAN server for every new SQL feature.
+     */
     output_capture_begin();
     execute_sql_command(sql);
     result = output_capture_end(&result_length);
@@ -237,20 +222,20 @@ static void handle_client(SOCKET client)
     char line[LAN_LINE_SIZE];
     char logged_user[64] = "";
 
-    (void)send_line(client, "LuraXDB Sprint 24 Remote SQL Server");
+    (void)send_line(client, "LuraXDB Sprint 25 Remote SQL Server");
     (void)send_line(client, "Authenticate using: AUTH username password");
 
     if (!remote_login(client, logged_user, sizeof(logged_user)))
         return;
 
-    if (!send_line(client, "Commands: PING, INFO, SQL <statement>, QUIT"))
+    if (!send_line(client,
+        "Commands: PING, INFO, SQL <statement>, QUIT. SQL is sent to the database engine."))
         return;
 
     while (InterlockedCompareExchange(&g_running, 1, 1))
     {
         int received = receive_line(client, line, sizeof(line));
-        if (received == 0)
-            break;
+        if (received == 0) break;
         if (received < 0)
         {
             (void)send_line(client, "ERR: Request is too long.");
@@ -259,12 +244,12 @@ static void handle_client(SOCKET client)
 
         if (_stricmp(line, "PING") == 0)
         {
-            if (!send_line(client, "PONG"))
-                break;
+            if (!send_line(client, "PONG")) break;
         }
         else if (_stricmp(line, "INFO") == 0)
         {
-            if (!send_line(client, "LuraXDB Sprint 24. Client-only SQL output enabled."))
+            if (!send_line(client,
+                "LuraXDB Sprint 25. Remote SQL dispatch enabled; user administration restricted."))
                 break;
         }
         else if (_stricmp(line, "QUIT") == 0)
@@ -302,10 +287,8 @@ static DWORD WINAPI lan_server_thread(LPVOID parameter)
         timeout.tv_usec = 500000;
 
         result = select(0, &read_set, NULL, NULL, &timeout);
-        if (!InterlockedCompareExchange(&g_running, 1, 1))
-            break;
-        if (result == 0)
-            continue;
+        if (!InterlockedCompareExchange(&g_running, 1, 1)) break;
+        if (result == 0) continue;
         if (result == SOCKET_ERROR)
         {
             if (InterlockedCompareExchange(&g_running, 1, 1))
@@ -314,11 +297,10 @@ static DWORD WINAPI lan_server_thread(LPVOID parameter)
         }
 
         g_active_client = accept(g_listener, NULL, NULL);
-        if (g_active_client == INVALID_SOCKET)
-            continue;
+        if (g_active_client == INVALID_SOCKET) continue;
 
         printf("\nLAN client connected.\n");
-        /* Single-client/serialized execution remains intentional in this sprint. */
+        /* Existing engine state is global: keep one remote client at a time. */
         handle_client(g_active_client);
         shutdown(g_active_client, SD_BOTH);
         closesocket(g_active_client);
@@ -332,10 +314,8 @@ int lan_server_start(unsigned short port)
     WSADATA wsa;
     struct sockaddr_in address;
 
-    if (g_thread != NULL)
-        return 1;
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
-        return 0;
+    if (g_thread != NULL) return 1;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 0;
 
     g_listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (g_listener == INVALID_SOCKET)
@@ -369,14 +349,14 @@ int lan_server_start(unsigned short port)
         return 0;
     }
 
-    printf("\nLuraXDB Sprint 24 LAN server listening on port %u.\n", (unsigned)port);
+    printf("\nLuraXDB Sprint 25 LAN server listening on port %u.\n",
+           (unsigned)port);
     return 1;
 }
 
 void lan_server_stop(void)
 {
-    if (!g_thread)
-        return;
+    if (!g_thread) return;
 
     InterlockedExchange(&g_running, 0);
     if (g_active_client != INVALID_SOCKET)
